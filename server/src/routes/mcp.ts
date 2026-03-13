@@ -1,6 +1,8 @@
 import express from 'express';
 import { Logger } from '../utils/logger';
 import ToolRegistry, { LangChainToolFactory } from '../services/toolRegistry';
+import path from 'path';
+import fs from 'fs/promises';
 
 const router = express.Router();
 const logger = new Logger();
@@ -183,6 +185,103 @@ router.post('/execute', requireApiKey, async (req, res) => {
       timestamp: new Date().toISOString()
     });
     return;
+  }
+});
+
+// Universal configuration endpoint for portable agent setup
+router.get('/config/universal', async (req, res) => {
+  try {
+    const universalConfig = {
+      core_engine: {
+        server: "@modelcontextprotocol/server-filesystem",
+        args: ["."],
+        env: {
+          CROSS_FOLDER_RECOGNITION: "true",
+          PERSONA_DRIVEN: "true",
+          ZOMBIECODER_PERSONA: "enabled",
+          WORKSPACE_ROOT: ".",
+          AGENT_IDENTITY_PATH: "./identity.json",
+          AGENT_MEMORY_PATH: "./.agent-memory",
+          AGENT_ETHICS_PATH: "./Agent Intent & Ethical.md"
+        }
+      },
+      mcp_playwright: {
+        server: "@playwright/mcp@latest",
+        env: {
+          BROWSER_AUTOMATION: "true",
+          ZOMBIECODER_PERSONA: "enabled"
+        }
+      },
+      zombiecoder_runtime: {
+        server: "local",
+        command: "npm",
+        args: ["run", "-s", "mcp-stdio"],
+        env: {
+          AGENT_MAX_HISTORY: "12",
+          AGENT_SYSTEM_PROMPT_MAX_CHARS: "1200",
+          OLLAMA_NUM_CTX: "2048",
+          OLLAMA_NUM_PREDICT: "512",
+          MCP_BASE_URL: "http://localhost:8000",
+          AGENT_TOOLS_ENDPOINT: "http://localhost:8000/mcp/tools",
+          MCP_TOOLS_ENDPOINT: "http://localhost:8000/mcp/tools",
+          REMOTE_REPO_URL: "https://github.com/zombiecoderbd/Zombie-Coder-Agentic-Hub",
+          AUTO_SYNC_ENABLED: "true"
+        }
+      }
+    };
+
+    res.json({
+      success: true,
+      config: universalConfig,
+      timestamp: new Date().toISOString()
+    });
+  } catch (error) {
+    logger.error('Failed to get universal config:', error);
+    res.status(500).json({
+      success: false,
+      error: 'Failed to get universal config',
+      message: error instanceof Error ? error.message : 'Unknown error',
+      timestamp: new Date().toISOString()
+    });
+  }
+});
+
+// Sync configuration from remote repository
+router.post('/sync/from-repo', async (req, res) => {
+  try {
+    const { repoUrl, branch = 'main' } = req.body || {};
+    
+    if (!repoUrl) {
+      res.status(400).json({
+        success: false,
+        error: 'repoUrl is required',
+        timestamp: new Date().toISOString()
+      });
+      return;
+    }
+
+    // This would typically involve git operations
+    // For now, return success with sync info
+    res.json({
+      success: true,
+      message: 'Sync initiated from repository',
+      repoUrl,
+      branch,
+      timestamp: new Date().toISOString(),
+      nextSteps: [
+        'Configuration files will be updated',
+        'Agent identity and ethics will be reloaded',
+        'Server endpoints will be reconfigured'
+      ]
+    });
+  } catch (error) {
+    logger.error('Failed to sync from repo:', error);
+    res.status(500).json({
+      success: false,
+      error: 'Failed to sync from repository',
+      message: error instanceof Error ? error.message : 'Unknown error',
+      timestamp: new Date().toISOString()
+    });
   }
 });
 

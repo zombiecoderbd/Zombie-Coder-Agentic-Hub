@@ -83,17 +83,85 @@ export function sanitizeModelResponse(rawResponse: string): string {
   const text = typeof rawResponse === 'string' ? rawResponse : '';
   if (!text.trim()) return text;
 
-  const forbidden = /(alibaba\s*cloud|created\s+by\s+alibaba|developed\s+by\s+alibaba)/i;
-  if (!forbidden.test(text)) return text;
+  // If the model tries to claim an external provider identity/ownership/developer, force ZombieCoder fixed identity.
+  // NOTE: Do NOT block responses just because they mention model names (e.g., "llama", "qwen").
+  // We only enforce when provider name appears together with an explicit identity/ownership claim.
+  const providerName = new RegExp(
+    [
+      'alibaba\\s*cloud',
+      'anthropic',
+      'openai',
+      'chatgpt',
+      'claude',
+      'google\\s*(deepmind)?',
+      'gemini',
+      'microsoft',
+      'meta\\s*(ai)?'
+    ].join('|'),
+    'i'
+  );
 
-  const withoutForbidden = text
-    .replace(/alibaba\s*cloud/gi, '')
-    .replace(/created\s+by\s+alibaba/gi, '')
-    .replace(/developed\s+by\s+alibaba/gi, '');
+  const explicitExternalAssistantIdentity = new RegExp(
+    [
+      'i\\s+am\\s+chatgpt\\b',
+      'i\\s+am\\s+claude\\b',
+      'i\\s+am\\s+gemini\\b',
+      'you\\s+are\\s+chatgpt\\b',
+      'you\\s+are\\s+claude\\b',
+      'you\\s+are\\s+gemini\\b'
+    ].join('|'),
+    'i'
+  );
 
-  if (withoutForbidden.includes(ZOMBIECODER_FIXED_IDENTITY_BN)) {
-    return withoutForbidden.replace(/\s{2,}/g, ' ').trim();
+  const explicitOwnershipClaim = new RegExp(
+    [
+      'i\\s+was\\s+created\\s+by\\b',
+      'i\\s+was\\s+developed\\s+by\\b',
+      'created\\s+by\\b',
+      'developed\\s+by\\b',
+      'built\\s+by\\b',
+      'owned\\s+by\\b'
+    ].join('|'),
+    'i'
+  );
+
+  const hasForbiddenIdentityClaim =
+    explicitExternalAssistantIdentity.test(text) || (providerName.test(text) && explicitOwnershipClaim.test(text));
+
+  if (!hasForbiddenIdentityClaim) return text;
+
+  const identityQuestionOrAnswerContext = new RegExp(
+    [
+      'who\\s+are\\s+you',
+      'what\\s+are\\s+you',
+      'what\\s+is\\s+zombiecoder',
+      'who\\s+developed\\s+you',
+      'who\\s+created\\s+you',
+      'who\\s+is\\s+your\\s+owner',
+      'তুমি\\s+কে',
+      'কে\\s+তোমাকে\\s+তৈরি',
+      'তোমার\\s+মালিক\\s+কে',
+      'জোম্বিকোডার\\s+কি'
+    ].join('|'),
+    'i'
+  );
+
+  const trimmed = text.trim();
+  const isMostlyIdentity = trimmed.length <= 240 || identityQuestionOrAnswerContext.test(trimmed);
+  if (isMostlyIdentity) {
+    return ZOMBIECODER_FIXED_IDENTITY_BN;
   }
 
-  return `${ZOMBIECODER_FIXED_IDENTITY_BN}\n\n${withoutForbidden}`.replace(/\s{2,}/g, ' ').trim();
+  // Otherwise, strip only the offending identity-claim lines/phrases and keep the rest of the answer.
+  const lines = trimmed.split(/\r?\n/);
+  const cleanedLines: string[] = [];
+  for (const line of lines) {
+    const l = line;
+    if (explicitExternalAssistantIdentity.test(l)) continue;
+    if (providerName.test(l) && explicitOwnershipClaim.test(l)) continue;
+    cleanedLines.push(l);
+  }
+
+  const cleaned = cleanedLines.join('\n').trim();
+  return cleaned || ZOMBIECODER_FIXED_IDENTITY_BN;
 }

@@ -58,7 +58,11 @@ export interface AgentTool {
  * Creates LangChain-compatible tools from registry configuration
  */
 export class LangChainToolFactory {
-    private static projectRoot = '/home/sahon/Zombie-dance';
+    private static projectRoot = (() => {
+        const envRoot = typeof process.env.PROJECT_ROOT === 'string' ? process.env.PROJECT_ROOT.trim() : '';
+        if (envRoot) return envRoot;
+        return path.resolve(process.cwd(), '..');
+    })();
 
     private static expandHome(p: string): string {
         if (typeof p !== 'string') return p as any;
@@ -220,7 +224,7 @@ try {
             .map((d: string) => this.expandHome(d));
 
         return new DynamicTool({
-            name: 'file_reader',
+            name: 'file_read',
             description: `Read files from allowed directories: ${allowedDirs.join(', ')}`,
             func: async (filePath: string) => {
                 try {
@@ -256,7 +260,7 @@ try {
             .map((d: string) => this.expandHome(d));
 
         return new DynamicTool({
-            name: 'file_writer',
+            name: 'file_write',
             description: `Write content to files in allowed directories: ${allowedDirs.join(', ')}`,
             func: async (input: string) => {
                 try {

@@ -232,7 +232,7 @@ You are ${agentConfig.name}, a ${agentConfig.type} agent.`;
         parts.push('');
         parts.push('[ANSWER]');
 
-        return parts.join('\n');
+        return applyGuardrailsToSystemPrompt(parts.join('\n'));
     }
 
     /**
@@ -252,7 +252,7 @@ You are ${agentConfig.name}, a ${agentConfig.type} agent.`;
         parts.push('');
         parts.push('[CODE_RESPONSE]');
 
-        return parts.join('\n');
+        return applyGuardrailsToSystemPrompt(parts.join('\n'));
     }
 
     /**

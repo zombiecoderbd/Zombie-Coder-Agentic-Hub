@@ -3,6 +3,7 @@ import { AgentConfig, ChatMessage } from '../services/ollama';
 import { ProviderGateway } from '../services/providerGateway';
 import { Logger } from '../utils/logger';
 import { executeQuery } from '../database/connection';
+import { sanitizeModelResponse } from '../utils/ethics';
 
 const router = express.Router();
 const providerGateway = new ProviderGateway();
@@ -75,31 +76,33 @@ router.post('/message', async (req, res) => {
 
                 // Create conversation if it doesn't exist
                 if (!convId) {
+                    const agentForConv = agentConfig?.id || 1;
+                    const sessionUuid = `conv-${Date.now()}`;
                     const convQuery = `
-                        INSERT INTO conversations (title, status, created_at, updated_at)
-                        VALUES (?, ?, NOW(), NOW())
+                        INSERT INTO conversations (title, agent_id, session_uuid, message_count, created_at, updated_at)
+                        VALUES (?, ?, ?, 0, NOW(), NOW())
                     `;
-                    const convResult: any = await executeQuery(convQuery, [`Conversation ${new Date().toISOString()}`, 'active']);
+                    const convResult: any = await executeQuery(convQuery, [`Conversation ${new Date().toISOString()}`, agentForConv, sessionUuid]);
                     convId = convResult.insertId;
                 }
 
                 // Save user message
                 const userMsgQuery = `
-                    INSERT INTO messages (conversation_id, sender_type, model_used, content, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, NOW(), NOW())
+                    INSERT INTO messages (conversation_id, sender_type, model_used, content, created_at)
+                    VALUES (?, ?, ?, ?, NOW())
                 `;
                 await executeQuery(userMsgQuery, [convId, 'user', model || 'default', message]);
 
                 // Save assistant response
                 const assistantMsgQuery = `
-                    INSERT INTO messages (conversation_id, sender_type, model_used, content, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, NOW(), NOW())
+                    INSERT INTO messages (conversation_id, sender_type, model_used, content, created_at)
+                    VALUES (?, ?, ?, ?, NOW())
                 `;
                 await executeQuery(assistantMsgQuery, [convId, 'agent', model || 'default', response]);
 
                 // Update conversation timestamp
                 const updateConvQuery = `
-                    UPDATE conversations SET updated_at = NOW() WHERE id = ?
+                    UPDATE conversations SET updated_at = NOW(), message_count = message_count + 2 WHERE id = ?
                 `;
                 await executeQuery(updateConvQuery, [convId]);
             } catch (err) {
@@ -265,17 +268,23 @@ router.post('/stream', async (req, res) => {
             }
             : undefined;
 
-        const finalText = await providerGateway.chat(gatewayMessages, resolvedModel, agentConfig);
-        const chunkSize = 24;
-        for (let i = 0; i < finalText.length; i += chunkSize) {
-            const chunk = finalText.slice(i, i + chunkSize);
-            fullResponse += chunk;
-            res.write(`data: ${JSON.stringify({
-                type: 'chunk',
-                content: chunk,
-                timestamp: new Date().toISOString()
-            })}\n\n`);
-            await new Promise(resolve => setTimeout(resolve, 10));
+        const finalText = await providerGateway.generateStream(
+            message,
+            resolvedModel,
+            agentConfig,
+            (chunk) => {
+                fullResponse += chunk;
+                res.write(`data: ${JSON.stringify({
+                    type: 'chunk',
+                    content: chunk,
+                    timestamp: new Date().toISOString()
+                })}\n\n`);
+            }
+        );
+
+        // Ensure fullResponse is populated even if the provider did not stream chunks for some reason.
+        if (!fullResponse) {
+            fullResponse = finalText;
         }
 
         // Save the conversation if database is available
@@ -322,9 +331,10 @@ router.post('/stream', async (req, res) => {
         }
 
         // Send completion message
+        const safeFullResponse = sanitizeModelResponse(fullResponse);
         res.write(`data: ${JSON.stringify({
             type: 'complete',
-            fullResponse: fullResponse,
+            fullResponse: safeFullResponse,
             timestamp: new Date().toISOString()
         })}\n\n`);
 
@@ -343,7 +353,7 @@ router.post('/stream', async (req, res) => {
         });
 
     } catch (error) {
-        logger.error('Stream chat error:', error);
+        logger.error('Stream chat error:', error instanceof Error ? error.message : String(error));
 
         res.write(`data: ${JSON.stringify({
             type: 'error',

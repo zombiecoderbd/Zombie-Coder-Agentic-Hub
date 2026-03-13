@@ -1,4 +1,5 @@
 import axios, { AxiosResponse } from 'axios';
+import type { AxiosError } from 'axios';
 import { Logger } from '../utils/logger';
 import { PromptTemplateService } from './promptTemplate';
 import { applyGuardrailsToSystemPrompt, sanitizeModelResponse } from '../utils/ethics';
@@ -115,6 +116,22 @@ export class OllamaService {
     private apiKey: string | null;
     private logger: Logger;
     public isConnected: boolean = false;
+
+    private formatAxiosError(error: any): Record<string, any> {
+        const e = error as AxiosError;
+        return {
+            message: e?.message,
+            code: (e as any)?.code,
+            status: e?.response?.status,
+            statusText: e?.response?.statusText,
+            url: (e as any)?.config?.url,
+            method: (e as any)?.config?.method,
+            timeout: (e as any)?.config?.timeout,
+            responseData: typeof e?.response?.data === 'string'
+                ? e.response.data.slice(0, 500)
+                : e?.response?.data
+        };
+    }
 
     constructor() {
         this.baseURL = process.env.OLLAMA_BASE_URL || 'http://localhost:11434';
@@ -287,12 +304,26 @@ export class OllamaService {
         prompt: string,
         model?: string,
         agentConfig?: AgentConfig,
-        overrides?: { baseURL?: string; timeoutMs?: number; preferStreaming?: boolean; apiKey?: string | null }
+        overrides?: {
+            baseURL?: string;
+            timeoutMs?: number;
+            preferStreaming?: boolean;
+            apiKey?: string | null;
+            rawPrompt?: boolean;
+            ollamaOptions?: Partial<{
+                temperature: number;
+                top_p: number;
+                num_predict: number;
+                stop: string[];
+            }>;
+        }
     ): Promise<string> {
         try {
             // Use PromptTemplateService for better prompt generation
             let fullPrompt: string;
-            if (agentConfig) {
+            if (overrides?.rawPrompt) {
+                fullPrompt = prompt;
+            } else if (agentConfig) {
                 fullPrompt = PromptTemplateService.generatePrompt(prompt, agentConfig);
             } else {
                 fullPrompt = this.buildFullPrompt(prompt, agentConfig);
@@ -305,12 +336,12 @@ export class OllamaService {
             const preferStreaming = Boolean(overrides?.preferStreaming);
 
             if (preferStreaming) {
-                return await this.streamGenerate(
-                    fullPrompt,
-                    model || agentConfig?.config?.model || this.defaultModel,
-                    undefined,
-                    { baseURL: resolvedBaseURL, timeoutMs: resolvedTimeoutMs }
-                );
+                return await this.streamGenerate(prompt, model || agentConfig?.config?.model || this.defaultModel, undefined, {
+                    baseURL: resolvedBaseURL,
+                    timeoutMs: resolvedTimeoutMs,
+                    apiKey: overrides?.apiKey,
+                    agentConfig
+                });
             }
 
             const response: AxiosResponse<GenerateResponse> = await axios.post(
@@ -320,10 +351,10 @@ export class OllamaService {
                     prompt: fullPrompt,
                     stream: false,
                     options: {
-                        temperature: 0.05,
-                        top_p: 0.3,
-                        num_predict: 300,
-                        stop: ["User:", "Assistant:", "\n\n"]
+                        temperature: overrides?.ollamaOptions?.temperature ?? 0.05,
+                        top_p: overrides?.ollamaOptions?.top_p ?? 0.3,
+                        num_predict: overrides?.ollamaOptions?.num_predict ?? 300,
+                        stop: overrides?.ollamaOptions?.stop ?? ["User:", "Assistant:"]
                     }
                 },
                 {
@@ -334,7 +365,11 @@ export class OllamaService {
 
             return sanitizeModelResponse(response.data.response || 'No response generated');
         } catch (error) {
-            this.logger.error('Failed to generate response:', error);
+            this.logger.error('Failed to generate response:', {
+                resolvedBaseURL: (typeof overrides?.baseURL === 'string' && overrides.baseURL.trim()) ? overrides.baseURL.trim() : this.baseURL,
+                model: model || agentConfig?.config?.model || this.defaultModel,
+                axios: this.formatAxiosError(error)
+            });
             throw new Error('Failed to generate response from Ollama');
         }
     }
@@ -365,7 +400,7 @@ export class OllamaService {
             const resolvedBaseURL = (typeof overrides?.baseURL === 'string' && overrides.baseURL.trim())
                 ? overrides.baseURL.trim().replace(/\/+$/, '')
                 : this.baseURL;
-            const resolvedTimeoutMs = typeof overrides?.timeoutMs === 'number' ? overrides.timeoutMs : 60000;
+            const resolvedTimeoutMs = typeof overrides?.timeoutMs === 'number' ? overrides.timeoutMs : 180000;
 
             const response: AxiosResponse<ChatResponse> = await axios.post(
                 `${resolvedBaseURL}/api/chat`,
@@ -377,7 +412,7 @@ export class OllamaService {
                         temperature: 0.05,
                         top_p: 0.3,
                         num_predict: 300,
-                        stop: ["User:", "Assistant:", "\n\n"]
+                        stop: ["User:", "Assistant:"]
                     }
                 },
                 {
@@ -397,9 +432,16 @@ export class OllamaService {
         prompt: string,
         model?: string,
         onChunk?: (chunk: string) => void,
-        overrides?: { baseURL?: string; timeoutMs?: number; apiKey?: string | null }
+        overrides?: { baseURL?: string; timeoutMs?: number; apiKey?: string | null; agentConfig?: AgentConfig }
     ): Promise<string> {
         try {
+            const agentConfig = overrides?.agentConfig;
+
+            // Apply agent/system prompt template just like non-stream generate()
+            const fullPrompt = agentConfig
+                ? PromptTemplateService.generatePrompt(prompt, agentConfig)
+                : this.buildFullPrompt(prompt, agentConfig);
+
             const resolvedBaseURL = (typeof overrides?.baseURL === 'string' && overrides.baseURL.trim())
                 ? overrides.baseURL.trim().replace(/\/+$/, '')
                 : this.baseURL;
@@ -409,7 +451,7 @@ export class OllamaService {
                 `${resolvedBaseURL}/api/generate`,
                 {
                     model: model || this.defaultModel,
-                    prompt: prompt,
+                    prompt: fullPrompt,
                     stream: true
                 },
                 {
@@ -422,10 +464,16 @@ export class OllamaService {
             let fullResponse = '';
 
             return new Promise((resolve, reject) => {
+                let buf = '';
                 response.data.on('data', (chunk: Buffer) => {
-                    const lines = chunk.toString().split('\n').filter((line: string) => line.trim());
+                    buf += chunk.toString('utf8');
+                    const lines = buf.split(/\r?\n/);
+                    buf = lines.pop() ?? '';
 
-                    for (const line of lines) {
+                    for (const raw of lines) {
+                        const line = raw.trim();
+                        if (!line) continue;
+
                         try {
                             const data = JSON.parse(line);
                             if (data.response) {
@@ -441,7 +489,7 @@ export class OllamaService {
                                 return;
                             }
                         } catch (parseError) {
-                            // Skip invalid JSON lines
+                            // ignore; usually incomplete JSON line (handled by buffer) or non-JSON noise
                         }
                     }
                 });
@@ -452,13 +500,38 @@ export class OllamaService {
                 });
 
                 response.data.on('end', () => {
+                    // Process any buffered line
+                    const leftover = buf.trim();
+                    if (leftover) {
+                        try {
+                            const data = JSON.parse(leftover);
+                            if (data.response) {
+                                const chunkText: string = data.response;
+                                const safeChunk = chunkText.replace(/alibaba\s*cloud/gi, '').replace(/created\s+by\s+alibaba/gi, '').replace(/developed\s+by\s+alibaba/gi, '');
+                                fullResponse += safeChunk;
+                                if (onChunk) {
+                                    onChunk(safeChunk);
+                                }
+                            }
+                        } catch {
+                            // ignore
+                        }
+                    }
+
                     if (fullResponse) {
                         resolve(sanitizeModelResponse(fullResponse));
+                        return;
                     }
+
+                    resolve('');
                 });
             });
         } catch (error) {
-            this.logger.error('Failed to stream generate:', error);
+            this.logger.error('Failed to stream generate:', {
+                resolvedBaseURL: (typeof overrides?.baseURL === 'string' && overrides.baseURL.trim()) ? overrides.baseURL.trim() : this.baseURL,
+                model: model || this.defaultModel,
+                axios: this.formatAxiosError(error)
+            });
             throw new Error('Failed to stream generate from Ollama');
         }
     }

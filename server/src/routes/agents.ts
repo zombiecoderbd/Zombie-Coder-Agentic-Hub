@@ -4,6 +4,8 @@ import { ProviderGateway } from '../services/providerGateway';
 import { Logger } from '../utils/logger';
 import { executeQuery } from '../database/connection';
 import { ragService } from '../services/ragService';
+import { sanitizeModelResponse } from '../utils/ethics';
+import { langChainAgentService } from '../services/langChainAgent';
 import fs from 'fs';
 import path from 'path';
 
@@ -131,7 +133,7 @@ router.get('/', async (req, res) => {
       return;
     }
   } catch (dbError) {
-    logger.warn('Failed to fetch agents from database:', dbError);
+    logger.warn('Failed to fetch agents from database:', dbError instanceof Error ? dbError.message : String(dbError));
     res.status(503).json({
       success: false,
       error: 'Database not available',
@@ -195,7 +197,7 @@ router.get('/:agentId/status', async (req, res) => {
     });
     return;
   } catch (error) {
-    logger.error(`Failed to get agent status for ${req.params.agentId}:`, error);
+    logger.error(`Failed to get agent status for ${req.params.agentId}:`, error instanceof Error ? error.message : String(error));
 
     res.status(500).json({
       success: false,
@@ -217,7 +219,7 @@ router.post('/:agentId/start', async (req, res) => {
       timestamp: new Date().toISOString()
     });
   } catch (error) {
-    logger.error(`Failed to start agent ${req.params.agentId}:`, error);
+    logger.error(`Failed to start agent ${req.params.agentId}:`, error instanceof Error ? error.message : String(error));
 
     res.status(500).json({
       success: false,
@@ -238,7 +240,7 @@ router.post('/:agentId/stop', async (req, res) => {
       timestamp: new Date().toISOString()
     });
   } catch (error) {
-    logger.error(`Failed to stop agent ${req.params.agentId}:`, error);
+    logger.error(`Failed to stop agent ${req.params.agentId}:`, error instanceof Error ? error.message : String(error));
 
     res.status(500).json({
       success: false,
@@ -338,10 +340,10 @@ router.post('/:agentId/call', async (req, res) => {
         modelName = config.model;
       }
     } catch (parseError) {
-      logger.warn('Failed to parse agent config; continuing with defaults', parseError);
+      logger.warn('Failed to parse agent config; continuing with defaults', parseError instanceof Error ? parseError.message : String(parseError));
     }
 
-    const validActions = ['generate_code', 'chat', 'generate'];
+    const validActions = ['generate_code', 'chat', 'generate', 'agent'];
     if (!validActions.includes(action)) {
       return res.status(400).json({
         success: false,
@@ -382,6 +384,58 @@ router.post('/:agentId/call', async (req, res) => {
       };
 
       try {
+        if (action === 'agent') {
+          const q = typeof payload?.prompt === 'string'
+            ? payload.prompt
+            : (typeof payload?.query === 'string' ? payload.query : '');
+          if (!q || !q.trim()) {
+            res.write(`data: ${JSON.stringify({
+              type: 'error',
+              error: 'Payload with prompt/query is required for agent action',
+              timestamp: new Date().toISOString()
+            })}\n\n`);
+            res.end();
+            return;
+          }
+
+          const agentStreamResult = await langChainAgentService.executeAgentStream({
+            agentId: numericId,
+            sessionId,
+            query: q,
+            model: requestedModelTopLevel || payload?.model || modelName,
+            onChunk
+          });
+
+          if (!agentStreamResult?.success) {
+            const responseTimeMs = Date.now() - startedAt;
+            res.write(`data: ${JSON.stringify({
+              type: 'error',
+              error: 'Agent runner failed',
+              message: agentStreamResult?.error || 'Unknown error',
+              response_time_ms: responseTimeMs,
+              agentId: numericId,
+              action,
+              sessionId,
+              timestamp: new Date().toISOString()
+            })}\n\n`);
+            res.end();
+            return;
+          }
+
+          const responseTimeMs = Date.now() - startedAt;
+          res.write(`data: ${JSON.stringify({
+            type: 'complete',
+            fullResponse: sanitizeModelResponse(fullResponse),
+            response_time_ms: responseTimeMs,
+            agentId: numericId,
+            action,
+            sessionId,
+            timestamp: new Date().toISOString()
+          })}\n\n`);
+          res.end();
+          return;
+        }
+
         if (action === 'generate_code' || action === 'generate') {
           if (!payload || typeof payload.prompt !== 'string' || !payload.prompt.trim()) {
             res.write(`data: ${JSON.stringify({
@@ -404,7 +458,7 @@ router.post('/:agentId/call', async (req, res) => {
               }
             }
           } catch (ragErr) {
-            logger.warn('RAG retrieve failed; continuing without RAG context', ragErr);
+            logger.warn('RAG retrieve failed; continuing without RAG context', ragErr instanceof Error ? ragErr.message : String(ragErr));
           }
 
           await providerGateway.generateStream(finalPrompt, resolvedModel, agentConfig, onChunk);
@@ -440,16 +494,17 @@ router.post('/:agentId/call', async (req, res) => {
               }
             }
           } catch (ragErr) {
-            logger.warn('RAG retrieve failed; continuing without RAG context', ragErr);
+            logger.warn('RAG retrieve failed; continuing without RAG context', ragErr instanceof Error ? ragErr.message : String(ragErr));
           }
 
           await providerGateway.chatStream(finalMessages, resolvedModel, agentConfig, onChunk);
         }
 
         const responseTimeMs = Date.now() - startedAt;
+        const safeFullResponse = sanitizeModelResponse(fullResponse);
         res.write(`data: ${JSON.stringify({
           type: 'complete',
-          fullResponse,
+          fullResponse: safeFullResponse,
           response_time_ms: responseTimeMs,
           agentId: numericId,
           action,
@@ -476,7 +531,60 @@ router.post('/:agentId/call', async (req, res) => {
     }
 
     try {
-      if (action === 'generate_code' || action === 'generate') {
+      if (action === 'agent') {
+        const q = typeof payload?.prompt === 'string'
+          ? payload.prompt
+          : (typeof payload?.query === 'string' ? payload.query : '');
+        if (!q || !q.trim()) {
+          const responseTimeMs = Date.now() - startedAt;
+          return res.status(400).json({
+            success: false,
+            error: 'Payload with prompt/query is required for agent action',
+            response_time_ms: responseTimeMs,
+            agentId,
+            action,
+            sessionId,
+            identity: identityPayload,
+            timestamp: new Date().toISOString()
+          });
+        }
+
+        const agentResult = await langChainAgentService.executeAgent({
+          agentId: numericId,
+          sessionId,
+          query: q,
+          model: requestedModelTopLevel || payload?.model || modelName
+        });
+
+        if (!agentResult?.success) {
+          const responseTimeMs = Date.now() - startedAt;
+          return res.status(500).json({
+            success: false,
+            error: 'Agent runner failed',
+            message: agentResult?.error || 'Unknown error',
+            response_time_ms: responseTimeMs,
+            agentId,
+            action,
+            sessionId,
+            identity: identityPayload,
+            timestamp: new Date().toISOString()
+          });
+        }
+
+        result = {
+          response: agentResult.output,
+          explanation: `Agent runner executed successfully using agent: ${dbAgent.name}`,
+          model: agentResult.model,
+          agent: {
+            id: dbAgent.id,
+            name: dbAgent.name,
+            type: dbAgent.type
+          },
+          toolsUsed: agentResult.toolsUsed,
+          latency: agentResult.latency,
+          sessionId: agentResult.sessionId
+        };
+      } else if (action === 'generate_code' || action === 'generate') {
         if (!payload || typeof payload.prompt !== 'string' || !payload.prompt.trim()) {
           const responseTimeMs = Date.now() - startedAt;
           return res.status(400).json({
@@ -495,14 +603,17 @@ router.post('/:agentId/call', async (req, res) => {
 
         let finalPrompt = payload.prompt;
         try {
-          if (process.env.RAG_ENABLED === '1' || String(process.env.RAG_ENABLED || '').toLowerCase() === 'true') {
+          const shouldUseRag = (process.env.RAG_ENABLED === '1' || String(process.env.RAG_ENABLED || '').toLowerCase() === 'true')
+            && payload.prompt.trim().length > 20;
+
+          if (shouldUseRag) {
             const { contextText } = await ragService.retrieveContext(finalPrompt, parseInt(String(process.env.RAG_TOP_K || '6'), 10));
             if (contextText && contextText.trim()) {
               finalPrompt = `${finalPrompt}\n\n[RAG_CONTEXT]\n${contextText}`;
             }
           }
         } catch (ragErr) {
-          logger.warn('RAG retrieve failed; continuing without RAG context', ragErr);
+          logger.warn('RAG retrieve failed; continuing without RAG context', ragErr instanceof Error ? ragErr.message : String(ragErr));
         }
 
         const dbResponse = await providerGateway.generate(finalPrompt, resolvedModel, agentConfig);
@@ -535,10 +646,12 @@ router.post('/:agentId/call', async (req, res) => {
 
         let finalMessages = payload.messages;
         try {
-          if (process.env.RAG_ENABLED === '1' || String(process.env.RAG_ENABLED || '').toLowerCase() === 'true') {
+          const shouldUseRag = (process.env.RAG_ENABLED === '1' || String(process.env.RAG_ENABLED || '').toLowerCase() === 'true');
+
+          if (shouldUseRag) {
             const lastUser = [...payload.messages].reverse().find((m: any) => m && m.role === 'user' && typeof m.content === 'string');
             const q = typeof lastUser?.content === 'string' ? lastUser.content : '';
-            if (q && q.trim()) {
+            if (q && q.trim().length > 20) {
               const { contextText } = await ragService.retrieveContext(q, parseInt(String(process.env.RAG_TOP_K || '6'), 10));
               if (contextText && contextText.trim()) {
                 finalMessages = [
@@ -552,7 +665,7 @@ router.post('/:agentId/call', async (req, res) => {
             }
           }
         } catch (ragErr) {
-          logger.warn('RAG retrieve failed; continuing without RAG context', ragErr);
+          logger.warn('RAG retrieve failed; continuing without RAG context', ragErr instanceof Error ? ragErr.message : String(ragErr));
         }
 
         const dbChatResponse = await providerGateway.chat(finalMessages, resolvedModel, agentConfig);
@@ -598,7 +711,7 @@ router.post('/:agentId/call', async (req, res) => {
     });
     return;
   } catch (error) {
-    logger.error(`Failed to call agent ${req.params.agentId}:`, error);
+    logger.error(`Failed to call agent ${req.params.agentId}:`, error instanceof Error ? error.message : String(error));
 
     const responseTimeMs = typeof (req as any)?._startedAt === 'number'
       ? Date.now() - (req as any)._startedAt

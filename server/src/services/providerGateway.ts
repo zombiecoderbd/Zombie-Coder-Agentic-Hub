@@ -29,7 +29,14 @@ export class ProviderGateway {
   private logger = new Logger();
   private ollama = new OllamaService();
 
-  private buildLlamaCppSystemMessage(): { role: 'system'; content: string } {
+  private buildLlamaCppSystemMessage(agentConfig?: any): { role: 'system'; content: string } {
+    // Use agent's system_prompt if available, otherwise use default
+    if (agentConfig?.system_prompt && typeof agentConfig.system_prompt === 'string') {
+      const fullPrompt = PromptTemplateService.buildSystemPrompt(agentConfig);
+      return { role: 'system', content: fullPrompt };
+    }
+    
+    // Fallback to minimal prompt
     const systemPrompt = PromptTemplateService.buildSystemPrompt();
     return { role: 'system', content: systemPrompt };
   }
@@ -56,7 +63,8 @@ export class ProviderGateway {
         const ok = await this.ollama.testConnection();
         if (ok) {
           return this.ollama.streamGenerate(prompt, resolvedModel, onChunk, {
-            timeoutMs: settings.requestTimeoutMs
+            timeoutMs: settings.requestTimeoutMs,
+            agentConfig
           });
         }
       } catch {
@@ -69,7 +77,8 @@ export class ProviderGateway {
       }
 
       return this.ollama.streamGenerate(prompt, resolvedModel, onChunk, {
-        timeoutMs: settings.requestTimeoutMs
+        timeoutMs: settings.requestTimeoutMs,
+        agentConfig
       });
     }
 
@@ -98,12 +107,14 @@ export class ProviderGateway {
       return this.ollama.streamGenerate(prompt, resolvedModel, onChunk, {
         baseURL: settings.providerEndpoint,
         timeoutMs: settings.requestTimeoutMs,
-        apiKey
+        apiKey,
+        agentConfig
       });
     }
 
     return this.ollama.streamGenerate(prompt, resolvedModel, onChunk, {
-      timeoutMs: settings.requestTimeoutMs
+      timeoutMs: settings.requestTimeoutMs,
+      agentConfig
     });
   }
 
@@ -445,7 +456,7 @@ export class ProviderGateway {
 
       if (llamaFallbackEnabled) {
         const endpoint = this.getLocalLlamaCppEndpoint();
-        const msg = [this.buildLlamaCppSystemMessage(), { role: 'user', content: prompt }];
+        const msg = [this.buildLlamaCppSystemMessage(agentConfig), { role: 'user', content: prompt }];
         return this.openAiCompatibleChat(endpoint, null, resolvedModel, msg, settings.requestTimeoutMs);
       }
 
@@ -484,7 +495,7 @@ export class ProviderGateway {
       }
 
       const apiKey = this.resolveApiKeyFromConfig(providerConfig);
-      const msg = [this.buildLlamaCppSystemMessage(), { role: 'user', content: prompt }];
+      const msg = [this.buildLlamaCppSystemMessage(agentConfig), { role: 'user', content: prompt }];
       return this.openAiCompatibleChat(settings.providerEndpoint, apiKey, resolvedModel, msg, settings.requestTimeoutMs);
     }
 
@@ -535,7 +546,7 @@ export class ProviderGateway {
           null,
           resolvedModel,
           [
-            this.buildLlamaCppSystemMessage(),
+            this.buildLlamaCppSystemMessage(agentConfig),
             ...messages.map(m => ({ role: m.role, content: m.content }))
           ],
           settings.requestTimeoutMs
@@ -585,7 +596,7 @@ export class ProviderGateway {
         apiKey,
         resolvedModel,
         [
-          this.buildLlamaCppSystemMessage(),
+          this.buildLlamaCppSystemMessage(agentConfig),
           ...messages.map(m => ({ role: m.role, content: m.content }))
         ],
         settings.requestTimeoutMs
@@ -630,7 +641,10 @@ export class ProviderGateway {
         if (ok) {
           // Use a serialized prompt for streaming generate
           const joined = messages.map(m => `${m.role}: ${m.content}`).join('\n');
-          return this.ollama.streamGenerate(joined, resolvedModel, onChunk, { timeoutMs: settings.requestTimeoutMs });
+          return this.ollama.streamGenerate(joined, resolvedModel, onChunk, {
+            timeoutMs: settings.requestTimeoutMs,
+            agentConfig
+          });
         }
       } catch {
       }
@@ -648,7 +662,10 @@ export class ProviderGateway {
       }
 
       const joined = messages.map(m => `${m.role}: ${m.content}`).join('\n');
-      return this.ollama.streamGenerate(joined, resolvedModel, onChunk, { timeoutMs: settings.requestTimeoutMs });
+      return this.ollama.streamGenerate(joined, resolvedModel, onChunk, {
+        timeoutMs: settings.requestTimeoutMs,
+        agentConfig
+      });
     }
 
     let providerConfig: any = {};
@@ -681,11 +698,15 @@ export class ProviderGateway {
       return this.ollama.streamGenerate(joined, resolvedModel, onChunk, {
         baseURL: settings.providerEndpoint,
         timeoutMs: settings.requestTimeoutMs,
-        apiKey
+        apiKey,
+        agentConfig
       });
     }
 
     const joined = messages.map(m => `${m.role}: ${m.content}`).join('\n');
-    return this.ollama.streamGenerate(joined, resolvedModel, onChunk, { timeoutMs: settings.requestTimeoutMs });
+    return this.ollama.streamGenerate(joined, resolvedModel, onChunk, {
+      timeoutMs: settings.requestTimeoutMs,
+      agentConfig
+    });
   }
 }

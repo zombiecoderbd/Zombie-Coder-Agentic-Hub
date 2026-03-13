@@ -184,6 +184,10 @@ export class ChromaManager {
       : path.join(venvPath, 'lib', 'python3', 'site-packages');
   }
 
+  private getSystemPythonCommand(): string {
+    return process.platform === 'win32' ? 'python' : 'python3';
+  }
+
   private looksLikeBrokenPip(stderr: string): boolean {
     const s = String(stderr || '');
     return s.includes('pip._vendor.packaging.version.InvalidVersion') || s.includes('InvalidVersion:') || s.includes("Invalid version: '3.12.0'");
@@ -198,6 +202,7 @@ export class ChromaManager {
 
     const venvPath = this.cfg.bootstrapVenvPath;
     const venvPython = this.getVenvPythonPath(venvPath);
+    const systemPython = this.getSystemPythonCommand();
 
     const pipSafeEnv: Record<string, string> = {
       PYTHONNOUSERSITE: '1',
@@ -212,7 +217,7 @@ export class ChromaManager {
     const venvExists = fs.existsSync(venvPython);
     if (!venvExists) {
       this.logger.info('Creating Chroma bootstrap venv', { venvPath });
-      const create = await this.runAndWait('python', ['-m', 'venv', venvPath], 10 * 60_000);
+      const create = await this.runAndWait(systemPython, ['-m', 'venv', venvPath], 10 * 60_000);
       if (create.code !== 0) {
         this.lastBootstrapError = `Failed to create venv: ${create.stderr || 'unknown error'}`;
         this.logger.warn(this.lastBootstrapError);
@@ -243,7 +248,7 @@ export class ChromaManager {
 
         this.logger.warn('Venv pip appears broken; falling back to system pip --target install', { venvPath, site });
         const targetInstall = await this.runAndWait(
-          'python',
+          systemPython,
           ['-m', 'pip', 'install', '--upgrade', '--target', site, 'chromadb'],
           25 * 60_000,
           pipSafeEnv
